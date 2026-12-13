@@ -22,7 +22,7 @@ def db(tmp_path):
 
 
 def test_example_routine_loads():
-    s = load_schedule(os.path.join(ROOT, "routine.yaml"))
+    s = load_schedule(os.path.join(ROOT, "tests", "routine_example.yaml"))
     assert [b.id for b in s.blocks] == ["morning", "day", "evening"]
     morning = s.block("morning")
     assert morning.start == datetime.time(8, 0) and morning.end == datetime.time(12, 0)  # конец = начало следующего
@@ -60,7 +60,7 @@ def test_bad_routine_fails_closed(tmp_path, body):
 
 def test_pending_hides_marked_and_finished_weekly(db):
     from bot import block_view, pending
-    s = load_schedule(os.path.join(ROOT, "routine.yaml"))
+    s = load_schedule(os.path.join(ROOT, "tests", "routine_example.yaml"))
     mon = datetime.date(2026, 12, 14)
     morning, evening = s.block("morning"), s.block("evening")
     assert [r.id for r in pending(s, db, morning, mon)] == ["breakfast", "supplements", "desk"]
