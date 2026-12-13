@@ -1,8 +1,8 @@
 """Miro: читаем план дня из ячейки календаря и пишем туда итог дня.
 
 Календарь — фрейм «Календарь · <Месяц> <год>», день — прямоугольник с числом.
-План пишет бот задач: текстовые пункты «• …» сверху ячейки.
-Итог пишет этот бот: один зелёный блок «✓ …» и «↻ …» внизу ячейки.
+Сверху ячейки — план от бота задач («• …»), его отмечаешь сам.
+Под полосой «сделано» — журнал дня от этого бота: один зелёный блок «✓ / ↻ / ✎» внизу ячейки.
 """
 import datetime
 import html
@@ -15,8 +15,7 @@ import requests
 MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
           "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 GREEN = "#067429"
-DONE_GRAY = "#8a8a8a"
-SUMMARY_MARKS = ("✓", "↻")   # по ним бот задач обходит блок итога
+SUMMARY_MARKS = ("✓", "↻", "✎")   # по ним бот задач обходит блок журнала
 _FONT, _LINE_H, _CHARS = 16, 23, 40
 _PAD, _BOTTOM_PAD = 20, 14
 _CACHE_TTL = 300
@@ -30,15 +29,12 @@ def is_summary(item: dict) -> bool:
     return plain(item.get("data", {}).get("content", "")).startswith(SUMMARY_MARKS)
 
 
-def is_plan_item(item: dict) -> bool:
-    return plain(item.get("data", {}).get("content", "")).startswith("•")
-
-
-def summary_html(done: list[str], unfinished: list[dict]) -> str:
+def summary_html(done: list[str], unfinished: list[dict], notes: list[str] = ()) -> str:
     lines = [f"✓ {html.escape(t)}" for t in done]
     for u in unfinished:
         stop = f" — остановился: {u['stopped_at']}" if u.get("stopped_at") else ""
         lines.append(f"↻ {html.escape(u['task'] + stop)}")
+    lines += [f"✎ {html.escape(t)}" for t in notes]
     return "".join(f"<p>{line}</p>" for line in lines)
 
 
@@ -90,26 +86,6 @@ class Miro:
             return None
         frame_id, cells = cached[1]
         return (frame_id, *cells[day.day])
-
-    def _texts_in(self, cell) -> list[dict]:
-        frame_id, left, top, w, h = cell
-        return [t for t in self._items({"type": "text", "parent_item_id": frame_id})
-                if left <= t["position"]["x"] <= left + w and top <= t["position"]["y"] <= top + h]
-
-    def plan(self, day: datetime.date) -> list[dict]:
-        """Пункты плана из ячейки дня: [{id, text}] сверху вниз."""
-        cell = self.cell(day)
-        if not cell:
-            return []
-        items = sorted((t for t in self._texts_in(cell) if is_plan_item(t)), key=lambda t: t["position"]["y"])
-        return [{"id": t["id"], "text": plain(t["data"]["content"]).lstrip("• ").strip()} for t in items]
-
-    def strike(self, item_id: str, text: str) -> None:
-        """Пункт плана выполнен: зачёркнут и серый."""
-        self._req("PATCH", f"/texts/{item_id}", json={
-            "data": {"content": f"<p><s>• {html.escape(text)}</s></p>"},
-            "style": {"color": DONE_GRAY},
-        })
 
     def write_summary(self, day: datetime.date, content_html: str, item_id: str | None) -> str:
         """Блок итога прижат к низу ячейки. Есть старый — обновляем его. Возвращает id блока."""

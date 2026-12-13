@@ -1,4 +1,4 @@
-"""Бот-коуч: днём напоминает о рутине, вечером собирает итог дня в календарь Miro."""
+"""Бот-коуч: рутина блоками дня с кнопками, вечером — журнал дня в календарь Miro."""
 import asyncio
 import datetime
 import logging
@@ -9,7 +9,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 
-from config import Schedule, load_schedule, load_settings
+from config import Block, Routine, Schedule, load_schedule, load_settings
 from db import DB
 from llm import LLM
 from miro import Miro, summary_html
@@ -30,75 +30,83 @@ def week_bounds(day: datetime.date) -> tuple[datetime.date, datetime.date]:
     return start, start + datetime.timedelta(days=6)
 
 # ---------------------------------------------------------------------------
-# Рутина: утренний список с кнопками
+# Рутина: блоки дня, кнопка исчезает после нажатия
 # ---------------------------------------------------------------------------
 
-def routine_view(schedule: Schedule, db: DB, day: datetime.date) -> tuple[str, InlineKeyboardMarkup | None]:
+def pending(schedule: Schedule, db: DB, block: Block, day: datetime.date) -> list[Routine]:
+    """Пункты блока, которые на сегодня ещё не отмечены (ни сделано, ни пропущено)."""
     marks = db.marks_for(day)
-    rows, lines = [], [f"Рутина на {day:%d.%m}"]
-    for r in schedule.routines:
+    out = []
+    for r in block.items:
+        if not r.due_on(day) or r.id in marks:
+            continue
         if r.per_week:
             start, end = week_bounds(day)
-            n = db.done_count(r.id, start, end)
-            mark = "✅" if marks.get(r.id) == "done" else "➕"
-            lines.append(f"{r.label}: {n}/{r.per_week} на этой неделе")
-            rows.append([InlineKeyboardButton(f"{mark} {r.title} сегодня", callback_data=f"t:{r.id}:{day}")])
-        elif r.due_on(day):
-            status = marks.get(r.id)
-            icon = {"done": "✅", "skipped": "⏭"}.get(status, "⬜")
-            rows.append([InlineKeyboardButton(f"{icon} {r.label}", callback_data=f"t:{r.id}:{day}"),
-                         InlineKeyboardButton("пропустить", callback_data=f"s:{r.id}:{day}")])
-    if len(lines) == 1 and not rows:
-        return f"На {day:%d.%m} рутины нет.", None
+            if db.done_count(r.id, start, end) >= r.per_week:
+                continue  # недельная цель уже выполнена
+        out.append(r)
+    return out
+
+
+def block_view(schedule: Schedule, db: DB, block: Block, day: datetime.date,
+               reminder: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
+    items = pending(schedule, db, block, day)
+    if not items:
+        return f"{block.title} ✅ всё отмечено", None
+    if reminder:
+        head = f"Не отмечено за блок «{block.title}»:"
+    else:
+        head = f"{block.title} · до {block.end:%H:%M}"
+    lines = [head]
+    for r in items:
+        if r.per_week:
+            start, end = week_bounds(day)
+            lines.append(f"{r.title}: {db.done_count(r.id, start, end)}/{r.per_week} на этой неделе")
+    rows = [[InlineKeyboardButton(f"✅ {r.label}", callback_data=f"t:{block.id}:{r.id}:{day}"),
+             InlineKeyboardButton("пропустить", callback_data=f"s:{block.id}:{r.id}:{day}")] for r in items]
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-async def send_routine(context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: datetime.date) -> None:
+async def job_block_start(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Начало блока: напомнить о хвостах прошлого блока, потом прислать новый."""
     app = context.application.bot_data
-    text, kb = await asyncio.to_thread(routine_view, app["schedule"], app["db"], day)
-    await context.bot.send_message(chat_id, text, reply_markup=kb)
-
-
-async def job_morning(context: ContextTypes.DEFAULT_TYPE) -> None:
-    app = context.application.bot_data
-    await send_routine(context, app["owner"], datetime.datetime.now(app["tz"]).date())
-
-
-async def job_remind(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Одно напоминание на пункт: только если сегодня он нужен и ещё не отмечен."""
-    app = context.application.bot_data
-    r = app["schedule"].by_id(context.job.data)
+    schedule, db = app["schedule"], app["db"]
     day = datetime.datetime.now(app["tz"]).date()
-    if not r or not r.due_on(day) or r.id in await asyncio.to_thread(app["db"].marks_for, day):
+    idx = next(i for i, b in enumerate(schedule.blocks) if b.id == context.job.data)
+    if idx > 0:
+        await send_block(context, schedule.blocks[idx - 1], day, reminder=True, only_if_pending=True)
+    await send_block(context, schedule.blocks[idx], day, only_if_pending=True)
+
+
+async def job_last_block_end(context: ContextTypes.DEFAULT_TYPE) -> None:
+    app = context.application.bot_data
+    day = datetime.datetime.now(app["tz"]).date()
+    await send_block(context, app["schedule"].blocks[-1], day, reminder=True, only_if_pending=True)
+
+
+async def send_block(context: ContextTypes.DEFAULT_TYPE, block: Block, day: datetime.date,
+                     reminder: bool = False, only_if_pending: bool = False, chat_id: int | None = None) -> None:
+    app = context.application.bot_data
+    text, kb = await asyncio.to_thread(block_view, app["schedule"], app["db"], block, day, reminder)
+    if kb is None and only_if_pending:
         return
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ сделано", callback_data=f"t:{r.id}:{day}"),
-                                InlineKeyboardButton("пропустить", callback_data=f"s:{r.id}:{day}")]])
-    await context.bot.send_message(app["owner"], f"Напоминаю: {r.label}", reply_markup=kb)
+    await context.bot.send_message(chat_id or app["owner"], text, reply_markup=kb)
 
 
 async def on_routine_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
-    kind, rid, day_s = q.data.split(":", 2)
+    kind, bid, rid, day_s = q.data.split(":", 3)
     app = context.application.bot_data
-    db, day = app["db"], datetime.date.fromisoformat(day_s)
-    r = app["schedule"].by_id(rid)
-    if not r:
+    schedule, db, day = app["schedule"], app["db"], datetime.date.fromisoformat(day_s)
+    block = schedule.block(bid)
+    if not block or not schedule.by_id(rid):
         await q.answer("Этого пункта уже нет в рутине")
         return
-    current = (await asyncio.to_thread(db.marks_for, day)).get(rid)
-    want = "done" if kind == "t" else "skipped"
-    if current == want:  # повторное нажатие снимает отметку
-        await asyncio.to_thread(db.unmark, day, rid)
-        await q.answer("Отметка снята")
-    else:
-        await asyncio.to_thread(db.mark, day, rid, want, "button")
-        await q.answer("Отмечено" if want == "done" else "Пропущено")
-    if q.message.text and q.message.text.startswith("Рутина на"):
-        text, kb = await asyncio.to_thread(routine_view, app["schedule"], db, day)
-        await q.edit_message_text(text, reply_markup=kb)
-    else:
-        state = {"done": "✅", "skipped": "⏭"}.get((await asyncio.to_thread(db.marks_for, day)).get(rid), "⬜")
-        await q.edit_message_text(f"{state} {r.label}")
+    await asyncio.to_thread(db.mark, day, rid, "done" if kind == "t" else "skipped", "button")
+    await q.answer("Отмечено" if kind == "t" else "Пропущено")
+    reminder = bool(q.message.text and q.message.text.startswith("Не отмечено"))
+    text, kb = await asyncio.to_thread(block_view, schedule, db, block, day, reminder)
+    await q.edit_message_text(text, reply_markup=kb)  # нажатая кнопка исчезает
 
 # ---------------------------------------------------------------------------
 # Вечернее голосовое и итог дня
@@ -109,12 +117,10 @@ def format_summary(day: datetime.date, s: dict, schedule: Schedule) -> str:
     lines += [f"✓ {t}" for t in s["done"]] or ["✓ (ничего не нашёл)"]
     for u in s["unfinished"]:
         lines.append(f"↻ {u['task']}" + (f" — остановился: {u['stopped_at']}" if u["stopped_at"] else ""))
+    lines += [f"✎ {t}" for t in s.get("notes", [])]
     if s["routine_done"]:
         titles = [schedule.by_id(r).title for r in s["routine_done"] if schedule.by_id(r)]
-        lines += ["", "Рутина: " + ", ".join(titles)]
-    plan = s.get("plan", [])
-    if s["plan_done"]:
-        lines += ["", "Зачеркну в плане: " + "; ".join(plan[i]["text"] for i in s["plan_done"] if i < len(plan))]
+        lines += ["", "Отмечу в рутине: " + ", ".join(titles)]
     return "\n".join(lines)
 
 
@@ -131,18 +137,10 @@ async def build_summary(context: ContextTypes.DEFAULT_TYPE, day: datetime.date, 
     if not notes:
         await context.bot.send_message(owner, f"За {day:%d.%m} голосовых нет — собирать нечего.")
         return
-    try:
-        plan = await asyncio.to_thread(app["miro"].plan, day)
-    except Exception as e:
-        log.warning("miro plan failed: %s", e)
-        plan = []
     old = await asyncio.to_thread(db.summary, day)
-    if correction and old:
-        plan = old["data"].get("plan", plan)  # те же индексы, что видел пользователь
-    routines = {r.id: r.title for r in schedule.routines if r.per_week or r.due_on(day)}
-    s = await asyncio.to_thread(app["llm"].summarize, notes, [p["text"] for p in plan], routines,
+    routines = {r.id: r.title for r in schedule.routines if r.due_on(day)}
+    s = await asyncio.to_thread(app["llm"].summarize, notes, routines,
                                 correction, old["data"] if (correction and old) else None)
-    s["plan"] = plan
     await asyncio.to_thread(db.save_summary, day, s, "draft", correction or None)
     await context.bot.send_message(owner, format_summary(day, s, schedule), reply_markup=SUMMARY_KB(day))
 
@@ -171,11 +169,7 @@ async def on_summary_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     s = stored["data"]
     for rid in s["routine_done"]:
         await asyncio.to_thread(db.mark, day, rid, "done", "voice")
-    plan = s.get("plan", [])
-    for i in s["plan_done"]:
-        if i < len(plan):
-            await asyncio.to_thread(miro.strike, plan[i]["id"], plan[i]["text"])
-    content = summary_html(s["done"], s["unfinished"])
+    content = summary_html(s["done"], s["unfinished"], s.get("notes", []))
     item_id = stored["miro_item_id"]
     if content:
         item_id = await asyncio.to_thread(miro.write_summary, day, content, item_id)
@@ -189,7 +183,7 @@ async def job_evening_prompt(context: ContextTypes.DEFAULT_TYPE) -> None:
     day = report_day(datetime.datetime.now(app["tz"]))
     if not await asyncio.to_thread(app["db"].fragments, day):
         await context.bot.send_message(
-            app["owner"], "Как прошёл день? Наговори вечернее голосовое: что сделал, что не доделал и где остановился.")
+            app["owner"], "Как прошёл день? Наговори вечернее голосовое: что сделал, что не доделал и где остановился, какие мысли.")
 
 
 async def job_auto_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -245,15 +239,19 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Днём присылаю рутину и напоминаю один раз о том, что не отмечено.\n"
+        "Утром, днём и вечером присылаю пункты рутины кнопками — нажал, и кнопка исчезла. "
+        "Что не отмечено к концу блока — напомню один раз.\n"
         "Вечером наговори, что сделал и что не доделал, — можно несколькими голосовыми. "
         "Потом «Собрать итог», проверишь, и я запишу его в календарь Miro.\n\n"
-        "/today — рутина на сегодня, /itog — собрать итог дня")
+        "/today — что ещё не отмечено сегодня, /itog — собрать итог дня")
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Все блоки дня с тем, что ещё не отмечено."""
     app = context.application.bot_data
-    await send_routine(context, update.effective_chat.id, datetime.datetime.now(app["tz"]).date())
+    day = datetime.datetime.now(app["tz"]).date()
+    for block in app["schedule"].blocks:
+        await send_block(context, block, day, chat_id=update.effective_chat.id)
 
 
 async def cmd_itog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -302,14 +300,13 @@ def main() -> None:
     app.add_error_handler(on_error)
 
     jq = app.job_queue
-    jq.run_daily(job_morning, schedule.morning_at.replace(tzinfo=tz), name="morning")
+    for b in schedule.blocks:
+        jq.run_daily(job_block_start, b.start.replace(tzinfo=tz), data=b.id, name=f"block:{b.id}")
+    jq.run_daily(job_last_block_end, schedule.blocks[-1].end.replace(tzinfo=tz), name="last_block_end")
     jq.run_daily(job_evening_prompt, schedule.evening_prompt_at.replace(tzinfo=tz), name="evening")
     jq.run_daily(job_auto_summary, schedule.auto_summary_at.replace(tzinfo=tz), name="auto_summary")
-    for r in schedule.routines:
-        if r.remind_at:
-            jq.run_daily(job_remind, r.remind_at.replace(tzinfo=tz), data=r.id, name=f"remind:{r.id}")
 
-    log.info("coach starting: %d routines, tz=%s, owner=%s", len(schedule.routines), tz, cfg["owner_chat_id"])
+    log.info("coach starting: %d blocks, %d items, tz=%s, owner=%s", len(schedule.blocks), len(schedule.routines), tz, cfg["owner_chat_id"])
     app.run_polling(drop_pending_updates=False)
 
 

@@ -34,28 +34,42 @@ class Routine:
     id: str
     title: str
     after: str = ""
-    remind_at: datetime.time | None = None
     days: list[int] = field(default_factory=lambda: list(range(7)))  # 0 = пн
     per_week: int = 0  # >0 — недельная цель, дни не важны
 
     @property
     def label(self) -> str:
-        """«Добавки (после завтрака)» — привязка видна в каждом сообщении."""
+        """«Витамины (после завтрака)» — привязка видна на кнопке."""
         return f"{self.title} (после {self.after})" if self.after else self.title
 
     def due_on(self, day: datetime.date) -> bool:
-        return self.per_week == 0 and day.weekday() in self.days
+        return self.per_week > 0 or day.weekday() in self.days
+
+
+@dataclass
+class Block:
+    id: str
+    title: str
+    start: datetime.time
+    end: datetime.time      # начало следующего блока или end у последнего
+    items: list[Routine]
 
 
 @dataclass
 class Schedule:
-    morning_at: datetime.time
     evening_prompt_at: datetime.time
     auto_summary_at: datetime.time
-    routines: list[Routine]
+    blocks: list[Block]
+
+    @property
+    def routines(self) -> list[Routine]:
+        return [r for b in self.blocks for r in b.items]
 
     def by_id(self, rid: str) -> Routine | None:
         return next((r for r in self.routines if r.id == rid), None)
+
+    def block(self, bid: str) -> Block | None:
+        return next((b for b in self.blocks if b.id == bid), None)
 
 
 def _parse_days(value, rid: str) -> list[int]:
@@ -72,26 +86,39 @@ def _parse_days(value, rid: str) -> list[int]:
 
 def load_schedule(path: str | Path) -> Schedule:
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    routines, seen = [], set()
-    for i, item in enumerate(raw.get("routines") or []):
-        rid = str(item.get("id", "")).strip()
-        if not re.fullmatch(r"[a-z0-9_]+", rid) or rid in seen:
-            raise SystemExit(f"[FATAL] routine.yaml, пункт {i + 1}: id латиницей и без повторов")
-        seen.add(rid)
-        per_week = int(item.get("per_week") or 0)
-        routines.append(Routine(
-            id=rid,
-            title=str(item.get("title") or rid),
-            after=str(item.get("after") or ""),
-            remind_at=_parse_time(item["remind_at"], rid) if item.get("remind_at") else None,
-            days=[] if per_week else _parse_days(item.get("days"), rid),
-            per_week=per_week,
-        ))
+    raw_blocks = raw.get("blocks") or []
+    if not raw_blocks:
+        raise SystemExit("[FATAL] routine.yaml: нет ни одного блока")
+    seen: set[str] = set()
+    starts = [_parse_time(b.get("start"), f"блок {b.get('id')}") for b in raw_blocks]
+    if starts != sorted(starts) or len(set(starts)) != len(starts):
+        raise SystemExit("[FATAL] routine.yaml: блоки должны идти по времени start")
+    last = raw_blocks[-1]
+    if not last.get("end"):
+        raise SystemExit("[FATAL] routine.yaml: у последнего блока нужен end")
+    blocks = []
+    for i, b in enumerate(raw_blocks):
+        bid = str(b.get("id", "")).strip()
+        items = []
+        for item in b.get("items") or []:
+            rid = str(item.get("id", "")).strip()
+            if not re.fullmatch(r"[a-z0-9_]+", rid) or rid in seen:
+                raise SystemExit(f"[FATAL] routine.yaml, блок {bid}: id пункта латиницей и без повторов")
+            seen.add(rid)
+            per_week = int(item.get("per_week") or 0)
+            items.append(Routine(
+                id=rid, title=str(item.get("title") or rid), after=str(item.get("after") or ""),
+                days=[] if per_week else _parse_days(item.get("days"), rid), per_week=per_week,
+            ))
+        if not re.fullmatch(r"[a-z0-9_]+", bid) or bid in seen:
+            raise SystemExit(f"[FATAL] routine.yaml: id блока латиницей и без повторов, получено {bid!r}")
+        seen.add(bid)
+        end = starts[i + 1] if i + 1 < len(starts) else _parse_time(last["end"], "end")
+        blocks.append(Block(id=bid, title=str(b.get("title") or bid), start=starts[i], end=end, items=items))
     return Schedule(
-        morning_at=_parse_time(raw.get("morning_at", "08:30"), "morning_at"),
         evening_prompt_at=_parse_time(raw.get("evening_prompt_at", "21:00"), "evening_prompt_at"),
         auto_summary_at=_parse_time(raw.get("auto_summary_at", "23:30"), "auto_summary_at"),
-        routines=routines,
+        blocks=blocks,
     )
 
 

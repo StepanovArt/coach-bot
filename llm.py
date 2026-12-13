@@ -3,7 +3,7 @@ import json
 import time
 
 TRANSCRIBE_VERSION = "t1"
-SUMMARY_VERSION = "s1"
+SUMMARY_VERSION = "s2"
 
 TRANSCRIBE_PROMPT = (
     "Transcribe this voice note in Russian or English. Return ONLY the cleaned text: "
@@ -13,27 +13,24 @@ TRANSCRIBE_PROMPT = (
     "Do not summarize, do not add anything."
 )
 
-SUMMARY_PROMPT = """You turn a person's end-of-day voice notes into a short day summary.
+SUMMARY_PROMPT = """You turn a person's end-of-day voice notes into a short day journal entry.
 Write in the language the person used (usually Russian). Return ONLY JSON:
 {{
   "done": ["..."],
   "unfinished": [{{"task": "...", "stopped_at": "..."}}],
-  "routine_done": ["routine_id"],
-  "plan_done": [0]
+  "notes": ["..."],
+  "routine_done": ["routine_id"]
 }}
 Rules:
-- done: what the person says they did today, one short line each, in their own words, no filler.
-  Small steps count ("разобрался, почему падал скрипт"). Include work that was not in the plan.
+- done: what they did today, one short line each, in their own words, no filler.
+  Small steps count ("разобрался, почему падал скрипт").
 - unfinished: what they started but did not finish; stopped_at is where they stopped, if they said it, else "".
+- notes: their thoughts, ideas and observations that are not tasks, one short line each.
 - routine_done: ids from the routine list that they say they did. Only ids from the list.
-- plan_done: indexes of plan items that their notes show as done. Only when it is clear.
-- Do not invent anything that is not in the notes. Nothing found for a field means an empty list.
+- Keep their meaning; drop repetitions and filler. Do not invent anything. Nothing for a field means [].
 
 Routine (id: title):
 {routines}
-
-Today's plan (index: item):
-{plan}
 
 Voice notes in order:
 {notes}
@@ -73,7 +70,7 @@ class LLM:
         contents = [types.Part.from_bytes(data=audio, mime_type="audio/ogg"), TRANSCRIBE_PROMPT]
         return self._logged("transcribe", TRANSCRIBE_VERSION, f"<audio {len(audio)} bytes>", contents, False).strip()
 
-    def summarize(self, notes: list[str], plan: list[str], routines: dict[str, str],
+    def summarize(self, notes: list[str], routines: dict[str, str],
                   correction: str = "", previous: dict | None = None) -> dict:
         corr = ""
         if correction:
@@ -82,16 +79,15 @@ class LLM:
                     "Apply the correction and return the full corrected JSON.")
         prompt = SUMMARY_PROMPT.format(
             routines="\n".join(f"{k}: {v}" for k, v in routines.items()) or "(none)",
-            plan="\n".join(f"{i}: {t}" for i, t in enumerate(plan)) or "(empty)",
             notes="\n".join(f"- {n}" for n in notes) or "(none)",
             correction=corr,
         )
         raw = self._logged("summarize", SUMMARY_VERSION, prompt, prompt, True)
-        return parse_summary(raw, set(routines), len(plan))
+        return parse_summary(raw, set(routines))
 
 
-def parse_summary(raw: str, routine_ids: set[str], plan_len: int) -> dict:
-    """Ответ модели → проверенный итог. Чужие id и индексы отбрасываем, а не верим им."""
+def parse_summary(raw: str, routine_ids: set[str]) -> dict:
+    """Ответ модели → проверенный итог. Чужие id отбрасываем, а не верим им."""
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -108,11 +104,9 @@ def parse_summary(raw: str, routine_ids: set[str], plan_len: int) -> dict:
             unfinished.append({"task": str(u["task"]).strip(), "stopped_at": str(u.get("stopped_at") or "").strip()})
         elif isinstance(u, str) and u.strip():
             unfinished.append({"task": u.strip(), "stopped_at": ""})
-    plan_done = sorted({int(i) for i in (data.get("plan_done") or [])
-                        if isinstance(i, (int, float)) or str(i).isdigit()} & set(range(plan_len)))
     return {
         "done": strings(data.get("done")),
         "unfinished": unfinished,
+        "notes": strings(data.get("notes")),
         "routine_done": [r for r in strings(data.get("routine_done")) if r in routine_ids],
-        "plan_done": plan_done,
     }

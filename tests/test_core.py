@@ -10,7 +10,7 @@ import pytest  # noqa: E402
 from config import load_schedule  # noqa: E402
 from db import DB  # noqa: E402
 from llm import parse_summary  # noqa: E402
-from miro import estimate_height, is_plan_item, is_summary, summary_html  # noqa: E402
+from miro import estimate_height, is_summary, summary_html  # noqa: E402
 
 TZ = ZoneInfo("Asia/Dubai")
 ROOT = os.path.dirname(os.path.dirname(__file__))
@@ -23,29 +23,59 @@ def db(tmp_path):
 
 def test_example_routine_loads():
     s = load_schedule(os.path.join(ROOT, "routine.yaml"))
-    assert [r.id for r in s.routines] == ["breakfast", "supplements", "lunch", "strength"]
-    sup = s.by_id("supplements")
-    assert sup.label == "Добавки (после завтрака)"
-    assert sup.remind_at == datetime.time(10, 30)
+    assert [b.id for b in s.blocks] == ["morning", "day", "evening"]
+    morning = s.block("morning")
+    assert morning.start == datetime.time(8, 0) and morning.end == datetime.time(12, 0)  # конец = начало следующего
+    assert s.blocks[-1].end == datetime.time(22, 0)
+    assert s.by_id("supplements").label == "Витамины (после завтрака)"
     assert s.by_id("strength").per_week == 2
-    assert not s.by_id("strength").due_on(datetime.date(2026, 12, 14))  # недельная цель — без дней
+    sunday = datetime.date(2026, 12, 13)
+    assert not s.by_id("desk").due_on(sunday) and s.by_id("desk").due_on(datetime.date(2026, 12, 14))
+
+
+def _write(tmp_path, body):
+    p = tmp_path / "r.yaml"
+    p.write_text(body, encoding="utf-8")
+    return p
 
 
 def test_days_parsing(tmp_path):
-    p = tmp_path / "r.yaml"
-    p.write_text("routines:\n  - {id: gym, title: Зал, days: [mon, wed, fri]}\n"
-                 "  - {id: rest, title: Отдых, days: weekends}\n", encoding="utf-8")
-    s = load_schedule(p)
+    s = load_schedule(_write(tmp_path, "blocks:\n  - id: m\n    start: '08:00'\n    end: '12:00'\n    items:\n"
+                                      "      - {id: gym, title: Зал, days: [mon, wed, fri]}\n"
+                                      "      - {id: rest, title: Отдых, days: weekends}\n"))
     assert s.by_id("gym").due_on(datetime.date(2026, 12, 14))      # понедельник
     assert not s.by_id("gym").due_on(datetime.date(2026, 12, 15))  # вторник
     assert s.by_id("rest").due_on(datetime.date(2026, 12, 13))     # воскресенье
 
 
-def test_bad_routine_fails_closed(tmp_path):
-    p = tmp_path / "r.yaml"
-    p.write_text("routines:\n  - {id: Завтрак, title: x}\n", encoding="utf-8")
+@pytest.mark.parametrize("body", [
+    "blocks:\n  - {id: m, start: '08:00', end: '12:00', items: [{id: Завтрак, title: x}]}\n",  # id не латиницей
+    "blocks:\n  - {id: m, start: '08:00', items: []}\n",                                          # нет end
+    "blocks:\n  - {id: a, start: '12:00', items: []}\n  - {id: b, start: '08:00', end: '20:00', items: []}\n",
+])
+def test_bad_routine_fails_closed(tmp_path, body):
     with pytest.raises(SystemExit):
-        load_schedule(p)
+        load_schedule(_write(tmp_path, body))
+
+
+def test_pending_hides_marked_and_finished_weekly(db):
+    from bot import block_view, pending
+    s = load_schedule(os.path.join(ROOT, "routine.yaml"))
+    mon = datetime.date(2026, 12, 14)
+    morning, evening = s.block("morning"), s.block("evening")
+    assert [r.id for r in pending(s, db, morning, mon)] == ["breakfast", "supplements", "desk"]
+    db.mark(mon, "breakfast", "done", "button")
+    db.mark(mon, "desk", "skipped", "button")
+    text, kb = block_view(s, db, morning, mon)
+    assert text == "Утро · до 12:00"
+    assert [row[0].text for row in kb.inline_keyboard] == ["✅ Витамины (после завтрака)"]  # нажатые исчезли
+    db.mark(mon, "supplements", "done", "button")
+    assert block_view(s, db, morning, mon) == ("Утро ✅ всё отмечено", None)
+    # силовая 2 раза в неделю: после двух раз в эту неделю больше не показывается
+    db.mark(mon, "strength", "done", "button")
+    db.mark(mon + datetime.timedelta(days=1), "strength", "done", "button")
+    assert "strength" not in [r.id for r in pending(s, db, evening, mon + datetime.timedelta(days=3))]
+    assert "strength" in [r.id for r in pending(s, db, evening, mon + datetime.timedelta(days=7))]
 
 
 def test_report_day_shifts_after_midnight():
@@ -80,24 +110,24 @@ def test_fragments_and_summary_keep_corrections_and_miro_id(db):
     assert s["corrections"] == ["замени a на b"] and s["miro_item_id"] == "miro-1"
 
 
-def test_parse_summary_drops_unknown_ids_and_bad_indexes():
+def test_parse_summary_drops_unknown_ids():
     raw = ('{"done": ["подготовка к экзамену", " "], "unfinished": [{"task": "CW2", "stopped_at": "графики"}, "отчёт"],'
-           ' "routine_done": ["breakfast", "hack"], "plan_done": [0, 5, "1"]}')
-    s = parse_summary(raw, {"breakfast", "lunch"}, plan_len=2)
+           ' "notes": ["бот задач надо упростить"], "routine_done": ["breakfast", "hack"]}')
+    s = parse_summary(raw, {"breakfast", "lunch"})
     assert s["done"] == ["подготовка к экзамену"]
     assert s["unfinished"] == [{"task": "CW2", "stopped_at": "графики"}, {"task": "отчёт", "stopped_at": ""}]
+    assert s["notes"] == ["бот задач надо упростить"]
     assert s["routine_done"] == ["breakfast"]
-    assert s["plan_done"] == [0, 1]
 
 
 def test_parse_summary_survives_garbage():
-    assert parse_summary("не json", set(), 0) == {"done": [], "unfinished": [], "routine_done": [], "plan_done": []}
+    assert parse_summary("не json", set()) == {"done": [], "unfinished": [], "notes": [], "routine_done": []}
 
 
 def test_summary_html_and_markers():
-    h = summary_html(["сделал <x>"], [{"task": "CW2", "stopped_at": "графики"}])
-    assert h == "<p>✓ сделал &lt;x&gt;</p><p>↻ CW2 — остановился: графики</p>"
+    h = summary_html(["сделал <x>"], [{"task": "CW2", "stopped_at": "графики"}], ["мысль"])
+    assert h == "<p>✓ сделал &lt;x&gt;</p><p>↻ CW2 — остановился: графики</p><p>✎ мысль</p>"
     assert is_summary({"data": {"content": h}})
-    assert not is_plan_item({"data": {"content": h}})
-    assert is_plan_item({"data": {"content": "<p>• купить молоко</p>"}})
-    assert estimate_height(h) == 2 * 23 + 10
+    assert is_summary({"data": {"content": "<p>✎ только мысли</p>"}})
+    assert not is_summary({"data": {"content": "<p>• купить молоко</p>"}})
+    assert estimate_height(h) == 3 * 23 + 10
