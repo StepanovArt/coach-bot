@@ -19,6 +19,7 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s", lev
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("coach")
 
+REPORT_ID = "evening_report"  # пункт рутины «вечернее голосовое»
 DAY_SHIFT = datetime.timedelta(hours=4)  # голосовое в 01:30 относится ко вчерашнему дню
 
 
@@ -232,6 +233,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     day = report_day(datetime.datetime.now(app["tz"]))
     n = await asyncio.to_thread(app["db"].add_fragment, day, kind, text)
+    if app["schedule"].by_id(REPORT_ID):  # отчёт пришёл — пункт рутины отмечается сам
+        await asyncio.to_thread(app["db"].mark, day, REPORT_ID, "done", "voice")
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("Собрать итог", callback_data=f"sum:{day}")]])
     preview = f"\n\n🎤 {text}" if kind == "voice" else ""
     await update.message.reply_text(f"Записал ({n}-е за {day:%d.%m}). Можно ещё или собрать итог.{preview}",

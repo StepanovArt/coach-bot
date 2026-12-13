@@ -38,4 +38,5 @@ blocks:
     items:
       - {id: bluelight, title: Очки от синего света, after: заката}
       - {id: dinner, title: Ужин в 20:00}
+      - {id: evening_report, title: Вечернее голосовое — отчёт за день}   # отмечается само, когда пришлёшь голосовое или текст
       - {id: phone_away, title: Убрать телефон в 22:30}
