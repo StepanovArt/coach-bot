@@ -6,6 +6,7 @@ import os
 import tempfile
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict, NetworkError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 
@@ -269,6 +270,11 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Сетевые сбои и Conflict при деплое (старый и новый экземпляр ненадолго опрашивают Telegram вместе)
+    # библиотека переживает сама, повторяя запрос, — в чат их не шлём, только в лог
+    if isinstance(context.error, (Conflict, NetworkError)):
+        log.warning("telegram polling issue: %s", context.error)
+        return
     log.error("handler failed", exc_info=context.error)
     owner = context.application.bot_data.get("owner")
     if owner:
