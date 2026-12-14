@@ -68,7 +68,8 @@ class LLM:
         with open(audio_path, "rb") as f:
             audio = f.read()
         contents = [types.Part.from_bytes(data=audio, mime_type="audio/ogg"), TRANSCRIBE_PROMPT]
-        return self._logged("transcribe", TRANSCRIBE_VERSION, f"<audio {len(audio)} bytes>", contents, False).strip()
+        out = self._logged("transcribe", TRANSCRIBE_VERSION, f"<audio {len(audio)} bytes>", contents, False)
+        return (out or "").strip()  # пустой ответ модели — не исключение, а повод повторить
 
     def summarize(self, notes: list[str], routines: dict[str, str],
                   correction: str = "", previous: dict | None = None) -> dict:

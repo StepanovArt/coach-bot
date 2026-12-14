@@ -241,35 +241,70 @@ async def job_auto_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
 # Сообщения
 # ---------------------------------------------------------------------------
 
-async def _voice_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str | None:
+async def _transcribe_file(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> tuple[str | None, str]:
+    """(текст, причина сбоя). Две попытки: сбои Gemini чаще всего разовые."""
     # Два шага: getFile → скачивание по file_path (делает download_to_drive)
-    tg_file = await context.bot.get_file(update.message.voice.file_id)
+    tg_file = await context.bot.get_file(file_id)
     tmp = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False)
     tmp.close()
+    error = ""
     try:
         await tg_file.download_to_drive(tmp.name)
-        return await asyncio.to_thread(context.application.bot_data["llm"].transcribe, tmp.name)
-    except Exception as e:
-        log.warning("transcription failed: %s", e)
-        return None
+        for attempt in (1, 2):
+            try:
+                text = await asyncio.to_thread(context.application.bot_data["llm"].transcribe, tmp.name)
+                if text:
+                    return text, ""
+                error = "модель вернула пустой ответ"
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"[:300]
+                log.warning("transcription failed (attempt %d): %s", attempt, error)
+            await asyncio.sleep(2)
+        return None, error
     finally:
         os.unlink(tmp.name)
 
 
+async def on_retry_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    file_id = context.user_data.get("retry_voice")
+    if not file_id:
+        await q.answer("Голосовое уже не найти — пришли ещё раз")
+        return
+    await q.answer("Пробую ещё раз…")
+    await q.edit_message_reply_markup(None)
+    await handle_text(update, context, *(await _voice_or_fail(update, context, file_id)))
+
+
+async def _voice_or_fail(update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str) -> tuple[str | None, str]:
+    text, error = await _transcribe_file(context, file_id)
+    if text:
+        context.user_data.pop("retry_voice", None)
+        return text, "voice"
+    context.user_data["retry_voice"] = file_id  # Telegram хранит файл, можно повторить позже
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Повторить расшифровку", callback_data="retry")]])
+    await context.bot.send_message(update.effective_chat.id,
+                                   f"⚠️ Не смог расшифровать голосовое: {error}", reply_markup=kb)
+    return None, "voice"
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    app = context.application.bot_data
     if update.message.voice:
-        text = await _voice_text(update, context)
-        if not text:
-            await update.message.reply_text("⚠️ Не смог расшифровать голосовое. Попробуй ещё раз или напиши текстом.")
-            return
-        kind = "voice"
+        text, kind = await _voice_or_fail(update, context, update.message.voice.file_id)
     else:
         text, kind = update.message.text.strip(), "text"
+    await handle_text(update, context, text, kind)
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str | None, kind: str) -> None:
+    if not text:
+        return
+    app = context.application.bot_data
+    reply = update.effective_message.reply_text
 
     fix_day = context.user_data.pop("fix_day", None)
     if fix_day:  # это правка итога, а не новый кусок отчёта
-        await update.message.reply_text("Поправляю…")
+        await reply("Поправляю…")
         await build_summary(context, datetime.date.fromisoformat(fix_day), correction=text)
         return
 
@@ -279,7 +314,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await asyncio.to_thread(app["db"].mark, day, REPORT_ID, "done", "voice")
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("Собрать итог", callback_data=f"sum:{day}")]])
     preview = f"\n\n🎤 {text}" if kind == "voice" else ""
-    await update.message.reply_text(f"Записал ({n}-е за {day:%d.%m}). Можно ещё или собрать итог.{preview}",
+    await reply(f"Записал ({n}-е за {day:%d.%m}). Можно ещё или собрать итог.{preview}",
                                     reply_markup=kb)
 
 
@@ -378,6 +413,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(on_routine_button, pattern=r"^[ts]:"))
     app.add_handler(CallbackQueryHandler(on_summary_button, pattern=r"^(sum|ok|fix):"))
+    app.add_handler(CallbackQueryHandler(on_retry_voice, pattern=r"^retry$"))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, on_message))
     app.add_error_handler(on_error)
 
