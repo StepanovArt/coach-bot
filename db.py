@@ -71,6 +71,11 @@ class DB:
         rows = self.conn.execute("SELECT routine_id, status FROM marks WHERE day = ?", (day.isoformat(),))
         return {r["routine_id"]: r["status"] for r in rows}
 
+    def first_day(self) -> datetime.date | None:
+        """День первой отметки — раньше бота не было, такие дни в статистику не идут."""
+        row = self.conn.execute("SELECT MIN(day) FROM marks").fetchone()
+        return datetime.date.fromisoformat(row[0]) if row and row[0] else None
+
     def done_count(self, routine_id: str, start: datetime.date, end: datetime.date) -> int:
         """Сколько раз сделано в [start, end] — для недельных целей."""
         row = self.conn.execute(

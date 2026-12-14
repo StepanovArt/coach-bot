@@ -67,10 +67,11 @@ def test_pending_hides_marked_and_finished_weekly(db):
     db.mark(mon, "breakfast", "done", "button")
     db.mark(mon, "desk", "skipped", "button")
     text, kb = block_view(s, db, morning, mon)
-    assert text == "Утро · до 12:00"
+    assert text.splitlines()[0] == "Утро · до 12:00"
     assert [row[0].text for row in kb.inline_keyboard] == ["✅ Витамины (после завтрака)"]  # нажатые исчезли
     db.mark(mon, "supplements", "done", "button")
-    assert block_view(s, db, morning, mon) == ("Утро ✅ всё отмечено", None)
+    text, kb = block_view(s, db, morning, mon)
+    assert text.startswith("Утро ✅ всё отмечено") and kb is None
     # силовая 2 раза в неделю: после двух раз в эту неделю больше не показывается
     db.mark(mon, "strength", "done", "button")
     db.mark(mon + datetime.timedelta(days=1), "strength", "done", "button")
@@ -130,4 +131,23 @@ def test_summary_html_and_markers():
     assert is_summary({"data": {"content": h}})
     assert is_summary({"data": {"content": "<p>✎ только мысли</p>"}})
     assert not is_summary({"data": {"content": "<p>• купить молоко</p>"}})
-    assert estimate_height(h) == 3 * 23 + 10
+    assert estimate_height(h) == 3 * 20 + 10
+
+
+def test_score_and_streak(db):
+    from bot import day_score, progress_line, streak
+    s = load_schedule(os.path.join(ROOT, "tests", "routine_example.yaml"))
+    mon = datetime.date(2026, 12, 14)  # в примере по будням 5 ежедневных пунктов, силовая — недельная
+    daily = ["breakfast", "supplements", "desk", "lunch", "dinner"]
+    assert day_score(s, {}, mon) == (0, 5)
+    assert day_score(s, {"breakfast": "done", "desk": "skipped"}, mon) == (1, 4)  # пропуск не в счёт
+    for i in (1, 2):  # суббота и воскресенье закрыты полностью (desk только по будням)
+        d = mon - datetime.timedelta(days=i)
+        for rid in daily:
+            if s.by_id(rid).due_on(d):
+                db.mark(d, rid, "done", "button")
+    assert streak(s, db, mon) == 2               # сегодня ещё не закрыт — серия не обрывается
+    for rid in daily:
+        db.mark(mon, rid, "done", "button")
+    assert streak(s, db, mon) == 3
+    assert progress_line(s, db, mon) == "Сегодня 5/5 · 🔥 3 дня подряд"

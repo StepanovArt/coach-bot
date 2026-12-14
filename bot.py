@@ -50,16 +50,57 @@ def pending(schedule: Schedule, db: DB, block: Block, day: datetime.date) -> lis
     return out
 
 
+def day_score(schedule: Schedule, marks: dict[str, str], day: datetime.date) -> tuple[int, int]:
+    """(сделано, всего) за день. Недельные цели не считаем, «пропустить» убирает пункт из «всего»."""
+    daily = [r for r in schedule.routines if not r.per_week and r.due_on(day)]
+    total = sum(1 for r in daily if marks.get(r.id) != "skipped")
+    done = sum(1 for r in daily if marks.get(r.id) == "done")
+    return done, total
+
+
+def streak(schedule: Schedule, db: DB, today: datetime.date) -> int:
+    """Сколько дней подряд всё сделано. Сегодня засчитывается, только когда уже закрыт;
+    незакрытое сегодня серию не обрывает — день ещё идёт."""
+    first = db.first_day()
+
+    def complete(d):
+        if first is None or d < first:
+            return False
+        done, total = day_score(schedule, db.marks_for(d), d)
+        return total > 0 and done == total
+
+    n = 1 if complete(today) else 0
+    d = today - datetime.timedelta(days=1)
+    while n < 3650 and complete(d):
+        n += 1
+        d -= datetime.timedelta(days=1)
+    return n
+
+
+def progress_line(schedule: Schedule, db: DB, day: datetime.date) -> str:
+    done, total = day_score(schedule, db.marks_for(day), day)
+    s = streak(schedule, db, day)
+    fire = f" · 🔥 {s} {_days(s)} подряд" if s else ""
+    return f"Сегодня {done}/{total}{fire}"
+
+
+def _days(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "день"
+    return "дня" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "дней"
+
+
 def block_view(schedule: Schedule, db: DB, block: Block, day: datetime.date,
                reminder: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
     items = pending(schedule, db, block, day)
+    progress = progress_line(schedule, db, day)
     if not items:
-        return f"{block.title} ✅ всё отмечено", None
+        return f"{block.title} ✅ всё отмечено\n{progress}", None
     if reminder:
         head = f"Не отмечено за блок «{block.title}»:"
     else:
         head = f"{block.title} · до {block.end:%H:%M}"
-    lines = [head]
+    lines = [head, progress]
     for r in items:
         if r.per_week:
             start, end = week_bounds(day)
@@ -105,7 +146,8 @@ async def on_routine_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await q.answer("Этого пункта уже нет в рутине")
         return
     await asyncio.to_thread(db.mark, day, rid, "done" if kind == "t" else "skipped", "button")
-    await q.answer("Отмечено" if kind == "t" else "Пропущено")
+    done, total = day_score(schedule, await asyncio.to_thread(db.marks_for, day), day)
+    await q.answer(("Отмечено" if kind == "t" else "Пропущено") + f" · {done}/{total}")
     reminder = bool(q.message.text and q.message.text.startswith("Не отмечено"))
     text, kb = await asyncio.to_thread(block_view, schedule, db, block, day, reminder)
     await q.edit_message_text(text, reply_markup=kb)  # нажатая кнопка исчезает
@@ -247,7 +289,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Что не отмечено к концу блока — напомню один раз.\n"
         "Вечером наговори, что сделал и что не доделал, — можно несколькими голосовыми. "
         "Потом «Собрать итог», проверишь, и я запишу его в календарь Miro.\n\n"
-        "/today — что ещё не отмечено сегодня, /itog — собрать итог дня")
+        "/today — что ещё не отмечено сегодня, /stats — неделя и серия, /itog — собрать итог дня")
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -256,6 +298,36 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     day = datetime.datetime.now(app["tz"]).date()
     for block in app["schedule"].blocks:
         await send_block(context, block, day, chat_id=update.effective_chat.id)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Неделя по дням и серия."""
+    app = context.application.bot_data
+    schedule, db = app["schedule"], app["db"]
+    today = datetime.datetime.now(app["tz"]).date()
+
+    def build() -> str:
+        lines, sum_done, sum_total = [], 0, 0
+        first = db.first_day() or today
+        for i in range(6, -1, -1):
+            d = today - datetime.timedelta(days=i)
+            if d < first:
+                continue  # бота ещё не было
+            done, total = day_score(schedule, db.marks_for(d), d)
+            sum_done, sum_total = sum_done + done, sum_total + total
+            bar = "🟩" * done + "⬜" * (total - done)
+            lines.append(f"{d:%d.%m} {bar} {done}/{total}")
+        pct = round(100 * sum_done / sum_total) if sum_total else 0
+        s = streak(schedule, db, today)
+        weekly = []
+        start, end = week_bounds(today)
+        for r in schedule.routines:
+            if r.per_week:
+                weekly.append(f"{r.title}: {db.done_count(r.id, start, end)}/{r.per_week} на этой неделе")
+        head = f"За {len(lines)} {_days(len(lines))}: {sum_done}/{sum_total} ({pct}%) · 🔥 {s} {_days(s)} подряд"
+        return "\n".join([head, ""] + lines + ([""] + weekly if weekly else []))
+
+    await update.message.reply_text(await asyncio.to_thread(build))
 
 
 async def cmd_itog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -303,6 +375,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("itog", cmd_itog))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(on_routine_button, pattern=r"^[ts]:"))
     app.add_handler(CallbackQueryHandler(on_summary_button, pattern=r"^(sum|ok|fix):"))
     app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, on_message))
